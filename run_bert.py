@@ -6,6 +6,9 @@ from Test import Test
 from pathlib import Path
 import os
 import json
+import re
+import shutil
+from tempfile import mkdtemp
 
 #parser = ArgumentParser()
 #
@@ -17,6 +20,9 @@ import json
 #
 #args = parser.parse_args()
 class BERT(Test):
+    MAX_ATTEMPTS = 3
+    MIN_EYE_OPENING = 150
+    MAX_MIDPOINT_ERRORS = 0
 
     def __init__(self, conn, board_sn=-1, tester=''):
         self.info_dict = {'name': "Flex Cable Bit Error Rate Test", 'board_sn': board_sn, 'tester': tester}
@@ -40,8 +46,8 @@ class BERT(Test):
         #   6: ROC2_DAQ_2 + FC2     (ROC2 DAQ link 2 + fast command 2) [FFH only]
         #   7: CLK320_2 + CLK320_2  (320MHz clock 2) [FFH only]
         #
-        FBH (Front/Back Hadronic) - 5 active e-links (channels 1-5), iskip=1
-        FFH (Front/Forward Hadronic) - 8 active e-links (channels 0-7), iskip=5
+        FBH (Front/Back Hadronic) - 5 active e-links (channels 0-4), iskip=1
+        FFH (Front/Forward Hadronic) - 8 active e-links (channels 0-7), iskip=1
         """
         if 'FFH' in board_sn.upper():
             # Front/Forward Hadronic cable configuration
@@ -78,8 +84,8 @@ class BERT(Test):
     def bert(self, **kwargs):
 
         self.passing_criteria = {
-            'min_fit_eo': 150,
-            'max_midpoint_errors': 0,
+            'min_fit_eo': self.MIN_EYE_OPENING,
+            'max_midpoint_errors': self.MAX_MIDPOINT_ERRORS,
         }
 
         self.scans = []
@@ -94,47 +100,99 @@ class BERT(Test):
         #self.setup_links(self.info_dict['board_sn'])
         self.set_prbs(1)
 
-        MAX_RETRIES = 3
-        scan_mask = self.cable_config['scan_mask']
-        link_names = self.cable_config.get('link_names', [])
-        min_eo = self.passing_criteria['min_fit_eo']
-        max_mp_err = self.passing_criteria['max_midpoint_errors']
+        return self.run_attempts(kwargs['iskip'], kwargs['nbits'], kwargs['output'])
 
-        for attempt in range(1, MAX_RETRIES + 1):
-            self.run_long_scan(kwargs['iskip'], kwargs['nbits'], kwargs['output'])
+    def report(self, message):
+        print(message)
+        self.conn.send(message)
 
-            fitdata = FitData(Path.home() / "BERT.csv", self.conn, scan_mask=scan_mask, iskip=self.cable_config["iskip"], link_names=link_names)
-            results = fitdata.get_results()
+    def make_archive(self):
+        serial = re.sub(r"[^A-Za-z0-9_-]", "_", str(self.info_dict['board_sn']))
+        root = Path.home() / "FlexTest" / "FlexCableTesting" / "bert_scans" / serial
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            prefix = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ-")
+            return Path(mkdtemp(prefix=prefix, dir=str(root)))
+        except OSError as exc:
+            self.report("WARNING: Cannot archive BERT scans: {}".format(exc))
+            return None
 
-            self.passed = True
-            self.data = {}
-            for i, r in enumerate(results):
-                key = link_names[i] if i < len(link_names) else str(i)
-                self.data[key] = r
+    def failure_reason(self, result):
+        if result.get("Failure Reason"):
+            return result["Failure Reason"]
+        width = result.get("Eye Opening", -999)
+        errors = result.get("Midpoint Errors", -999)
+        if not (width >= 0 and errors >= 0):
+            return "Invalid fit"
+        reasons = []
+        if width < self.passing_criteria['min_fit_eo']:
+            reasons.append("eye opening {}".format(width))
+        if errors > self.passing_criteria['max_midpoint_errors']:
+            reasons.append("{} midpoint errors".format(errors))
+        return ", ".join(reasons)
 
-            # Check pass/fail against criteria
-            for name, r in self.data.items():
-                eo = r.get("Eye Opening", -999)
-                mp_err = r.get("Midpoint Errors", -999)
-                if eo < min_eo or mp_err > max_mp_err:
-                    self.passed = False
+    def run_attempts(self, iskip, nbits, output):
+        max_attempts = self.MAX_ATTEMPTS
+        names = self.cable_config['link_names']
+        if not names or len(names) != sum(self.cable_config['scan_mask']):
+            raise ValueError("BERT link names and scan mask disagree")
+        previous_no_zero = set()
+        archive = self.make_archive()
+        if archive:
+            self.report("BERT scans: {}".format(archive))
 
-            if self.passed:
-                if attempt > 1:
-                    print("BERT passed on retry {} of {}".format(attempt, MAX_RETRIES))
+        for attempt in range(1, max_attempts + 1):
+            self.report("BERT attempt {}/{}".format(attempt, max_attempts))
+            self.run_long_scan(iskip, nbits, output)
+            if archive:
+                scan_path = archive / "attempt-{}.csv".format(attempt)
+                try:
+                    shutil.copyfile(output, scan_path)
+                except OSError as exc:
+                    self.report("WARNING: Cannot save scan: {}".format(exc))
+
+            fit = FitData(output, self.conn, scan_mask=self.cable_config['scan_mask'],
+                          iskip=iskip, link_names=names)
+            results = fit.get_results()
+            # Each attempt must pass on its own, including every configured link.
+            links = {}
+            failures = {}
+            no_zero = set()
+            for i, name in enumerate(names):
+                result = results[i] if i < len(results) else FitData.failed_fit("Missing link")
+                links[name] = result
+                reason = self.failure_reason(result)
+                if reason:
+                    failures[name] = reason
+                    if result.get("Minimum Errors", 0) > 0:
+                        no_zero.add(name)
+            persistent = previous_no_zero & no_zero
+            previous_no_zero = no_zero
+            passed = not failures
+            if archive:
+                record = dict(self.info_dict, attempt=attempt, passed=passed,
+                              test_data=links, passing_criteria=self.passing_criteria,
+                              failures=failures, persistent_no_zero=sorted(persistent))
+                try:
+                    scan_path.with_suffix(".json").write_text(json.dumps(record, indent=2))
+                except OSError as exc:
+                    self.report("WARNING: Cannot save fit results: {}".format(exc))
+
+            if passed:
+                self.report("BERT passed on attempt {}".format(attempt))
                 break
-            elif attempt < MAX_RETRIES:
-                failed = [n for n, r in self.data.items() if r.get("Eye Opening", -999) < min_eo or r.get("Midpoint Errors", -999) > max_mp_err]
-                print("BERT attempt {}/{} failed on: {}. Retrying...".format(attempt, MAX_RETRIES, ", ".join(failed)))
-            else:
-                failed = [n for n, r in self.data.items() if r.get("Eye Opening", -999) < min_eo or r.get("Midpoint Errors", -999) > max_mp_err]
-                print("BERT failed after {} attempts. Failed links: {}".format(MAX_RETRIES, ", ".join(failed)))
-
-        self.data = {'test_data': self.data, 'passing_criteria': self.passing_criteria}
- 
+            for name, reason in failures.items():
+                self.report("BERT attempt {} failed on {}: {}".format(attempt, name, reason))
+            if persistent:
+                self.report("Stopping: no zero-error delay on two consecutive scans for " +
+                            ", ".join(sorted(persistent)))
+                break
+            if attempt < max_attempts:
+                self.report("Retrying all links")
+        if not passed:
+            self.report("BERT failed after {} attempts".format(attempt))
         self.conn.send("Done.")
-
-        return self.passed, self.data
+        return passed, {'test_data': links, 'passing_criteria': self.passing_criteria}
 
     def reset_zeros(self):
         ZERO_MODE = 7

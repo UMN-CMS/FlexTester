@@ -1,92 +1,77 @@
 #!/usr/bin/python
-import sys
-#import matplotlib as mpl
-#mpl.use('tkagg')
-
-from math import sqrt, isnan
-import matplotlib.pyplot as plt
+from math import sqrt, isnan, isfinite
 from scipy.optimize import curve_fit
 from scipy.special import erf
 from pandas import read_csv
-from argparse import ArgumentParser
 
 class FitData:
     
     def __init__(self, path_data, conn, scan_idx=-1, num_scan=-1, scan_mask=None, iskip=1, link_names=None):
-        self.all_data = read_csv(path_data, header=None, delim_whitespace=True)
+        self.all_data = read_csv(path_data, header=None, sep=r'\s+')
         self.path = path_data
         self.num_scan = num_scan        
         self.scan_idx = scan_idx
         self.conn = conn
         self.iskip = iskip
         self.link_names = link_names if link_names is not None else []
-#        print("In fit_bert_tmp.py: __init__") 
-#        print("self.path:", self.path)
-#        print("self.num_scan:", self.num_scan)
-#        print("self.scan_idx:",  self.scan_idx)
-#        print("self.conn:", self.conn)
-#        print("scan_mask", scan_mask)
-#        print("self.iskip:", self.iskip)
 
-        if self.scan_idx is not -1:
+        self.results = []
+        if self.scan_idx != -1:
             self.single_scan = self.get_one_scan(self.scan_idx)
-            self.do_fit(scan_idx, self.single_scan)
+            self.results.append(self.do_fit(scan_idx, self.single_scan))
         elif scan_mask is not None:
-#            print("Scan mask is not none. It is", scan_mask)
-            self.results = []
-            for i,mask_val in enumerate(scan_mask):
-                if mask_val:
-                    name = self.link_names[len(self.results)] if len(self.results) < len(self.link_names) else "ELINK_{}".format(i)
-                    print(f"Fitting {name}...")
-                    self.conn.send("Fitting {}...".format(name))
-#                    print("Calling self.get_one_scan(i), where i is", i)
-                    i_scan = self.get_one_scan(i)
-                    res = self.do_fit(i, i_scan)
-                    if res is None:
-                        res = {'Midpoint': -999, 'Eye Opening': -999, 'Midpoint Errors': -999}
-                    res["Module"] = mask_val
-                    self.results.append(res)
+            for i, enabled in enumerate(scan_mask):
+                if not enabled:
+                    continue
+                index = len(self.results)
+                name = self.link_names[index] if index < len(self.link_names) else "ELINK_{}".format(i)
+                print("Fitting {}...".format(name))
+                self.conn.send("Fitting {}...".format(name))
+                if i in self.all_data.columns:
+                    result = self.do_fit(i, self.get_one_scan(i))
                 else:
-                    print("Skipping column {}".format(i))
-
+                    result = self.failed_fit("Missing scan column")
+                result["Module"] = enabled
+                self.results.append(result)
 
     def get_results(self):
         return self.results
 
+    @staticmethod
+    def failed_fit(reason):
+        return {"Eye Opening": -999, "Midpoint": -999, "Midpoint Errors": -999,
+                "Failure Reason": reason}
+
     def do_fit(self, scan_idx, scan):
-#        print("In fit_bert_tmp.py: do_fit")
-        self.guess = []
-
         scan = self.invert_check(scan)
-        maxes = self.get_peaks(scan)
-#        print("Maxes:", maxes)
-        if len(maxes) > 2:
-            maxes = maxes[:2]
+        counts = scan['ydata']
+        if not counts or any(not isfinite(y) or y < 0 or y != int(y) for y in counts):
+            return self.failed_fit("Invalid error counts")
+        minimum = int(min(counts))
+        if minimum > 0:
+            result = self.failed_fit("No zero-error delay (minimum {})".format(minimum))
+            result["Minimum Errors"] = minimum
+            return result
 
-        if len(maxes) < 2:
-            self.conn.send("Bad scan with index {}, double check that this line is connected".format(scan_idx))
-            return {"Eye Opening": -999, "Midpoint": -999, "Midpoint Errors": -999}
+        peaks = self.get_peaks(scan)
+        if len(peaks) < 2:
+            return self.failed_fit("Fewer than two supported peaks")
 
-        #if not good_scan:
-        #    self.conn.send("Bad scan with index {}, double check that this line is connected".format(scan_idx))
-        #    return {"Eye Opening": -999, "Midpoint": -999, "Midpoint Errors": -999}
+        guess = self.get_guess(scan, peaks)
+        window = self.pad_scan(self.trim_scan(scan, *peaks), 50)
+        params = self.fit_scan(window, 0, guess)
+        if params is None or not all(isfinite(v) for v in params):
+            return self.failed_fit("Eye fit did not converge")
 
-        guess = self.get_guess(scan, maxes)
-        #xmin, xmax = self.get_window(scan)
-        xmin, xmax = maxes
-        scan = self.trim_scan(scan, xmin, xmax)
-        scan = self.pad_scan(scan, 50)
-
-        i_fit = 0
-
-        fit_params = self.fit_scan(scan, i_fit, guess)
-
-        if fit_params is not None:
-            data = self.plot_scan(scan, scan_idx, fit_params)
-        else:
-            return None       
- 
-        return data
+        # Padding is for the fit only. Always check a measured delay.
+        left, _, _, right, _, _ = params
+        mid = self.iskip * round((left + right) / (2 * self.iskip))
+        if not (left < right and peaks[0] < mid < peaks[1] and mid in scan['xdata']):
+            return self.failed_fit("Invalid fitted eye or unmeasured midpoint")
+        width = round(right - left)
+        print("Eye opening: {}".format(width))
+        return {"Eye Opening": width, "Midpoint": mid,
+                "Midpoint Errors": int(counts[scan['xdata'].index(mid)])}
 
     def invert_check(self, scan):
         # If the line needs to be inverted, we can simply invert the data by subtraction
@@ -103,72 +88,12 @@ class FitData:
         return scan
 
     def get_one_scan(self, iscan):
-        scan = {'xdata': [], 'ydata': []}
-        for i in range(len(self.all_data[0])):
-            scan['xdata'].append(self.all_data[0][i])
-            scan['ydata'].append(self.all_data[iscan][i])
-            
-        return scan
+        return {'xdata': self.all_data[0].tolist(),
+                'ydata': self.all_data[iscan].tolist()}
 
     def get_guess(self, scan, maxes):
         max_y = max(scan['ydata'])
-        x1 = 0
-        x2 = 0
-        mid = maxes[1] - maxes[0]
-        least_diff = 1e12
-        for (x,y) in zip(scan['xdata'],scan['ydata']):
-            if x < maxes[0] or x > maxes[1]: continue
-            diff = abs(max_y/2 - y)
-            if diff < least_diff:
-                least_diff = diff
-                if x < mid:
-                    x1 = x
-                else:
-                    x2 = x
-            if x == mid:
-                least_diff = 1e12
-
-        guess = [maxes[0], 5, max_y, maxes[1], 5, max_y]
-        
-        return guess
-
-    def plot_scan(self, scan, scan_idx, fit_params):
-#        print("In fit_bert_tmp.py: plot scan")
-        x1, w1, TD1, x2, w2, TD2 = fit_params
-
-        width = round(x2 - x1)
-        mid = self.iskip*round((x2+x1)/(2*self.iskip))
-        if mid > 0 and mid < 499:
-            mid_err = scan["ydata"][scan['xdata'].index(int(mid))]
-        else:
-            mid_err = -1
-
-#        print("x1:", x1)
-#        print("w1:", w1)
-#        print("TD1:", TD1)
-#        print("x2:", x2)
-#        print("w2:", w2)
-#        print("TD2:", TD2)
-        print("Eye opening: {}".format(width))
-#        fig, axs = plt.subplots(2, gridspec_kw={'height_ratios': [2, 1]})
-#        axs[0].scatter(scan['xdata'], scan['ydata'], label="BERT Data", s=10)
-#        axs[0].set_yscale('log')
-#        axs[0].grid(color="black", linestyle=':')
-#        axs[0].axis([min(scan['xdata'])-15, max(scan['xdata'])+15, 0.1, 1e13])
-#        y_fit = [self.fit_func(x, x1, w1, TD1, x2, w2, TD2) for x in scan['xdata']]
-#        axs[0].plot(scan['xdata'], y_fit, color="red", label="Fit")
-#        axs[1].set_xlabel("Time Delay")
-#        axs[1].grid(color='black', linestyle=":")
-#        axs[0].set_ylabel("BER Count")
-#        axs[1].set_ylabel("Fit Pull")
-#        fig.suptitle("BER Scan for TRIG_ELINK_{} ({:e} PRBS per delay)".format(scan_idx, self.num_scan))
-#        axs[0].legend(loc="upper center")
-#        axs[0].set_title("Eye-Opening Width: {}".format(round(x2 - x1, 1)))
-#        self.plot_residuals(scan, fit_params, axs[1])
-#        plt.savefig("figures/{}_elink{}.png".format(self.path.split("/")[1][:-4], scan_idx))
-#        plt.savefig("elink{}.png".format(self.scan_idx))       
-        return {"Eye Opening": round(x2-x1), "Midpoint": round((x2+x1)/2), "Midpoint Errors": mid_err}
-
+        return [maxes[0], 5, max_y, maxes[1], 5, max_y]
 
     def plot_residuals(self, scan, fit_params, ax):
         res = []
@@ -180,26 +105,22 @@ class FitData:
         ax.scatter(scan['xdata'], res, s=10)
 
     def get_peaks(self, scan):
-        # Find contiguous non-zero regions (bumps) and the peak of each
+        # Compare separate nonzero regions to the strongest peak.
+        # Only select peaks supported by at least two half-height samples.
+        # The raw data remain unchanged for fitting and error counting.
+        counts = scan['ydata']
+        if not counts:
+            return []
+        half_height = max(counts) / 2.0
         bumps = []
-        in_bump = False
-        bump_start = 0
-
-        for i, y in enumerate(scan['ydata']):
-            if y > 0 and not in_bump:
-                in_bump = True
-                bump_start = i
-            elif y == 0 and in_bump:
-                in_bump = False
-                bump_data = scan['ydata'][bump_start:i]
-                peak_idx = bump_start + bump_data.index(max(bump_data))
-                bumps.append(scan['xdata'][peak_idx])
-
-        # Handle bump that extends to the end of the scan
-        if in_bump:
-            bump_data = scan['ydata'][bump_start:]
-            peak_idx = bump_start + bump_data.index(max(bump_data))
-            bumps.append(scan['xdata'][peak_idx])
+        start = 0
+        for end in range(len(counts) + 1):
+            if end < len(counts) and counts[end] > 0:
+                continue
+            if sum(y >= half_height for y in counts[start:end]) >= 2:
+                peak = max(range(start, end), key=counts.__getitem__)
+                bumps.append(scan['xdata'][peak])
+            start = end + 1
 
         if len(bumps) < 2:
             return []
@@ -207,7 +128,7 @@ class FitData:
         if len(bumps) == 2:
             return bumps
 
-        # 3+ bumps means a wrap-around: pick the closest adjacent pair
+        # Preserve the original tie-break for multiple substantial peaks.
         min_gap = float('inf')
         best = [bumps[0], bumps[1]]
         for i in range(len(bumps) - 1):
@@ -215,7 +136,7 @@ class FitData:
             if gap < min_gap:
                 min_gap = gap
                 best = [bumps[i], bumps[i+1]]
-        return best            
+        return best
 
 
     def get_window(self, scan):
@@ -262,8 +183,8 @@ class FitData:
 #        print("In fit_bert_tmp.py: fit_scan")
         try:
             params, _ = curve_fit(self.fit_func, scan['xdata'], scan['ydata'], p0 = guess, maxfev=5000)        
-        except:
-            print("Bad Scan, moving to next")
+        except (RuntimeError, ValueError, FloatingPointError, OverflowError) as exc:
+            print("Eye fit failed: {}".format(exc))
             return None
         if i_fit == 0:
             return params
