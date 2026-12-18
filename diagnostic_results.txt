@@ -1,0 +1,87 @@
+ADS124 Channel Diagnostic Results
+===================================
+Date: March 16, 2026
+Tester: cmstester8, new FH interposer installed
+
+====================================================================
+TEST 1: FFH V4 cable (320SCFFH4010001)
+====================================================================
+
+KNOWN BH MEASUREMENTS:
+  VMON_REF0 -> PROBE_DC:    2000.00 ohms  OPEN/FAIL
+  PWR_EN -> X_RESETb:       1395.06 ohms  OPEN/FAIL
+  VMON_REF1 -> WAGON_TYPE:  2000.00 ohms  OPEN/FAIL
+  VMON_REF2 -> PROBE_DC:    2000.00 ohms  OPEN/FAIL
+
+FULL SCAN: 1 valid reading out of 280 measurements
+  IDAC0 (AIN0):  0 readings
+  IDAC1 (AIN3):  0 readings
+  IDAC2 (AIN5):  0 readings
+  IDAC3 (AIN9):  1 reading  -> AIN1-AIN2 = 14.20 ohms
+  IDAC5 (AIN11): 0 readings
+
+CONCLUSION: V4 FH cable pinout is almost entirely incompatible with
+the new FH interposer. Only one current loop exists.
+
+====================================================================
+TEST 2: FFH V3 cable (320SCFFH3000036)
+====================================================================
+
+KNOWN BH MEASUREMENTS:
+  VMON_REF0 -> PROBE_DC:      64.49 ohms  OK
+  PWR_EN -> X_RESETb:         12.15 ohms  OK
+  VMON_REF1 -> WAGON_TYPE:  2000.00 ohms  OPEN/FAIL
+  VMON_REF2 -> PROBE_DC:      39.47 ohms  OK
+
+FULL SCAN: 45 valid readings out of 280 measurements
+  IDAC0 (AIN0):  11 readings
+  IDAC1 (AIN3):  13 readings
+  IDAC2 (AIN5):   0 readings  ** AIN5 completely disconnected **
+  IDAC3 (AIN9):  13 readings
+  IDAC5 (AIN11):  8 readings
+
+KEY FINDING: AIN5 (IDAC2) and AIN8 (VMON_REF1) are not routed through
+the new FH interposer. These are the two channels needed for the
+VMON_REF1 -> WAGON_TYPE measurement. All other channels work correctly.
+
+====================================================================
+TEST 3: FBH V4 cable (BH interposer)
+====================================================================
+
+KNOWN BH MEASUREMENTS:
+  VMON_REF0 -> PROBE_DC:      64.35 ohms  OK
+  PWR_EN -> X_RESETb:         12.24 ohms  OK
+  VMON_REF1 -> WAGON_TYPE:    11.57 ohms  OK
+  VMON_REF2 -> PROBE_DC:      39.55 ohms  OK
+
+FULL SCAN: 76 valid readings out of 280 measurements
+  IDAC0 (AIN0):  14 readings
+  IDAC1 (AIN3):  17 readings
+  IDAC2 (AIN5):  14 readings
+  IDAC3 (AIN9):  17 readings
+  IDAC5 (AIN11): 14 readings
+
+ALL channels fully connected. Baseline reference.
+
+====================================================================
+SUMMARY
+====================================================================
+
+Channel Connectivity (valid readings per IDAC):
+
+              BH V4    FFH V3    FFH V4
+IDAC0 AIN0:    14        11         0
+IDAC1 AIN3:    17        13         0
+IDAC2 AIN5:    14         0         0    <-- Missing on FH interposer
+IDAC3 AIN9:    17        13         1
+IDAC5 AIN11:   14         8         0
+
+New FH Interposer Issues:
+  1. AIN5 (IDAC2) not routed - breaks WAGON_TYPE measurement for all FH cables
+  2. AIN8 (VMON_REF1) not routed - also needed for WAGON_TYPE measurement
+  3. V4 FH cable has entirely different pinout - nearly all paths disconnected
+
+BERT Elink Status (separate from resistance):
+  Elinks 1-5: Working on both FFH V3 and FFH V4
+  Elinks 6-7: Dead on new FH interposer (worked on old FH interposer)
+  Confirmed not a polarity issue (tested with flipped invert_map)

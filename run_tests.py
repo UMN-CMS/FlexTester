@@ -5,24 +5,28 @@ import sys
 board_id = sys.argv[1]
 
 from wagon_rtd import id_resist_test
-from run_iic_check import IIC_Check
 from run_bert import BERT
-from multiprocessing import Pipe
 
-c1, c2 = Pipe()
+
+class Console:
+    # The standalone test has no GUI consuming the other end of a pipe.
+    # BERT already prints its own progress, and both results are shown below.
+    def send(self, message):
+        pass
+
+
+console = Console()
 
 test_info = {'board_sn': 'FlexCable_{}'.format(board_id), 'tester': "Billy"}
 
 print()
 print("RUNNING RESISTANCE TEST:")
 print()
-res_test = id_resist_test(c1, **test_info)
-#print("Running IIC Check")
-#IIC_Check(c1, **test_info)
+res_test = id_resist_test(console, **test_info)
 print()
 print("RUNNING BERT TEST:")
 print()
-bert_test = BERT(c1, **test_info) 
+bert_test = BERT(console, **test_info)
 
 # Print final summary
 print()
@@ -57,13 +61,11 @@ for name, r in bert_data['test_data'].items():
     eo = r.get("Eye Opening", -999)
     mp = r.get("Midpoint", -999)
     mp_err = r.get("Midpoint Errors", -999)
-    reasons = []
-    if eo < min_eo:
-        reasons.append("EO")
-    if mp_err > max_mp_err:
-        reasons.append("MpErr")
-    status = "FAIL" if reasons else "PASS"
+    reason = bert_test.failure_reason(r)
+    status = "FAIL" if reason else "PASS"
     print("{:<25} {:>12} {:>10} {:>16} {:>8}".format(name, eo, mp, mp_err, status))
+    if reason:
+        print("  {}".format(reason))
 print("-" * 75)
 print()
 print("All tests done")
